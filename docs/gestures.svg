@@ -1,0 +1,43 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+
+<svg xmlns="http://www.w3.org/2000/svg" width="580" height="218" viewBox="0 0 580 218" role="img" aria-labelledby="title desc">
+  <title id="title">Air Mouse grip and navigation gestures</title>
+  <desc id="desc">Hold the Thingy:53 flat with SW3 on top and USB-C facing the screen. Hold SW3 and roll the board around the line from you to the USB-C port. The left edge moves down for Back and the right edge moves down for Forward. The dashed line shows the starting level.</desc>
+  <style>
+    text { font-family: Inter, system-ui, sans-serif; fill: #193442; }
+    .heading { font-size: 18px; font-weight: 600; }
+    .label { font-size: 16px; }
+    .device { fill: #e5eff1; stroke: #435f6a; stroke-width: 1.6; }
+    .inset { fill: #fff; stroke: #435f6a; stroke-width: 1.4; }
+    .level { stroke: #718b94; stroke-width: 1.3; stroke-dasharray: 4 4; }
+    .motion { fill: none; stroke: #006c73; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect width="580" height="218" rx="12" fill="#f8fbfb"/>
+  <g text-anchor="middle">
+    <text class="heading" x="94" y="27">Top view</text>
+    <text class="label" x="94" y="53">USB-C to screen</text>
+    <rect class="device" x="38" y="69" width="112" height="110" rx="20"/>
+    <rect class="inset" x="80" y="66" width="28" height="7" rx="3"/>
+    <circle class="inset" cx="122" cy="145" r="18"/>
+    <text x="122" y="150" font-size="14">SW3</text>
+    <path class="motion" d="M94 84v84"/>
+    <text class="label" x="94" y="201">Roll axis</text>
+    <text class="heading" x="370" y="27">Your view with SW3 held</text>
+    <line class="level" x1="213" y1="110" x2="346" y2="110"/>
+    <g transform="rotate(-22 279 110)">
+      <rect class="device" x="226" y="103" width="106" height="14" rx="5"/>
+    </g>
+    <circle class="inset" cx="279" cy="110" r="3.5"/>
+    <path class="motion" d="M218 110v29m-5-6 5 6 5-6"/>
+    <text class="heading" x="279" y="174">Back</text>
+    <text class="label" x="279" y="198">Left edge down</text>
+    <line class="level" x1="396" y1="110" x2="529" y2="110"/>
+    <g transform="rotate(22 462 110)">
+      <rect class="device" x="409" y="103" width="106" height="14" rx="5"/>
+    </g>
+    <circle class="inset" cx="462" cy="110" r="3.5"/>
+    <path class="motion" d="M524 110v29m-5-6 5 6 5-6"/>
+    <text class="heading" x="462" y="174">Forward</text>
+    <text class="label" x="462" y="198">Right edge down</text>
+  </g>
+</svg>

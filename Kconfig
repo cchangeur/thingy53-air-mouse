@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+source "Kconfig.zephyr"
+
+config AIR_MOUSE_DEAD_ZONE_MRAD_S
+	int "Cursor dead zone in milliradians per second"
+	range 0 250
+	default 25
+	help
+	  Ignore gyroscope motion below this angular speed in the cursor plane.
