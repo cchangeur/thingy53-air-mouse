@@ -23,6 +23,8 @@ By default, the mouse remembers up to eight hosts and connects to one at a time.
 
 Battery level is available over Bluetooth. The LED starts pulsing red at 20% charge or below.
 
+The status LED adjusts to ambient light between 1% and 6% PWM duty. It uses a dim 2% setting at startup or when the light sensor cannot be read.
+
 ## Build and flash
 
 Install **nRF Connect SDK v3.2.4** and its toolchain. In the SDK terminal, run this from the SDK workspace and set `-s` to your checkout. [SDK installation guide](https://academy.nordicsemi.com/courses/nrf-connect-sdk-fundamentals/lessons/lesson-1-nrf-connect-sdk-introduction/topic/exercise-1-1/)
@@ -32,13 +34,21 @@ west build --sysbuild -b thingy53/nrf5340/cpuapp \
   -s /path/to/thingy53-air-mouse -d build/air-mouse
 ```
 
-Connect a USB data cable. Switch **SW1 off**, hold **SW2**, switch **SW1 on**, then release **SW2**. The ZIP contains the mouse firmware and its HCI IPC radio. Replace `YOUR_SERIAL` with the number listed for **Bootloader Thingy:53**.
+Connect a USB data cable. Switch **SW1 off**, hold **SW2**, switch **SW1 on**, then release **SW2**. Replace `YOUR_SERIAL` with the number listed for **Bootloader Thingy:53**.
 
 ```sh
 nrfutil install device
 nrfutil device list --traits mcuBoot
-nrfutil device program --serial-number YOUR_SERIAL --firmware build/air-mouse/dfu_application.zip
 ```
+
+When the board already runs Air Mouse, update the application with `zephyr.signed.hex`. Replace `YOUR_CHECKOUT_NAME` with the name of the directory you passed to `west build -s`.
+
+```sh
+nrfutil device program --serial-number YOUR_SERIAL \
+  --firmware build/air-mouse/YOUR_CHECKOUT_NAME/zephyr/zephyr.signed.hex
+```
+
+For initial installation, `dfu_application.zip` contains both the application and its HCI IPC radio. Use a package whose radio image is compatible with the board's network bootloader.
 
 ### USB troubleshooting
 
@@ -54,6 +64,6 @@ Pull requests are welcome.
 
 Project source code is licensed under the [GNU General Public License v3.0](LICENSE).
 
-The build links the SDK's HID service under the [Nordic 5-Clause License](https://github.com/nrfconnect/sdk-nrf/blob/v3.2.4/LICENSE).
+The build links the SDK's HID service and BH1749 sensor driver under the [Nordic 5-Clause License](https://github.com/nrfconnect/sdk-nrf/blob/v3.2.4/LICENSE).
 
 Copyright © 2026 cchangeur and contributors.

@@ -10,8 +10,11 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/drivers/fuel_gauge.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/pwm.h>
+#include <zephyr/drivers/sensor.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/device_runtime.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/atomic.h>
 
@@ -35,17 +38,28 @@ LOG_MODULE_REGISTER(air_mouse);
 #define BATTERY_RECOVERED_PERCENT 25
 #define BATTERY_LED_PERIOD_MS 4000
 #define BATTERY_LED_PULSE_MS 180
+#define LED_PWM_PERIOD_NS PWM_KHZ(1)
+#define LED_MIN_DUTY_PERMILLE 10
+#define LED_DEFAULT_DUTY_PERMILLE 20
+#define LED_MAX_DUTY_PERMILLE 60
+#define LIGHT_SAMPLE_MS 1000
+#define LIGHT_SETTLE_MS 350
+#define LIGHT_DARK_COUNTS 8
+#define LIGHT_BRIGHT_COUNTS 300
+#define LIGHT_SAMPLE_IDLE (-1)
 
 BT_HIDS_DEF(mouse_hid, REPORT_SIZE);
 K_TIMER_DEFINE(poll_timer, NULL, NULL);
+K_THREAD_STACK_DEFINE(light_work_stack, 1024);
 
 static const struct gpio_dt_spec click_button = GPIO_DT_SPEC_GET(DT_ALIAS(sw0), gpios);
 static const struct gpio_dt_spec pairing_button = GPIO_DT_SPEC_GET(DT_ALIAS(sw1), gpios);
 static const struct device *const fuel_gauge = DEVICE_DT_GET(DT_NODELABEL(fuel_gauge));
-static const struct gpio_dt_spec leds[] = {
-	GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios),
-	GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios),
-	GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios),
+static const struct device *const light_sensor = DEVICE_DT_GET(DT_NODELABEL(bh1749));
+static const struct pwm_dt_spec leds[] = {
+	PWM_DT_SPEC_GET(DT_ALIAS(pwm_led0)),
+	PWM_DT_SPEC_GET(DT_ALIAS(pwm_led1)),
+	PWM_DT_SPEC_GET(DT_ALIAS(pwm_led2)),
 };
 
 enum led_color {
@@ -56,6 +70,13 @@ enum led_color {
 	LED_AMBER = LED_RED | LED_GREEN,
 	LED_PURPLE = LED_RED | LED_BLUE,
 };
+
+static bool led_ready;
+static enum led_color led_color;
+static uint32_t led_color_since;
+static atomic_t led_duty = ATOMIC_INIT(LED_DEFAULT_DUTY_PERMILLE);
+static atomic_t light_sample_color = ATOMIC_INIT(LIGHT_SAMPLE_IDLE);
+static struct k_work_q light_work_queue;
 
 static atomic_t connected;
 static atomic_t bonded;
@@ -96,17 +117,115 @@ static const struct bt_data advertising_data[] = {
 	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME, sizeof(CONFIG_BT_DEVICE_NAME) - 1),
 };
 
-static void set_led(enum led_color color)
+static void init_led(void)
 {
-	static enum led_color previous = LED_OFF;
+	/* All three channels share PWM0. Keep it resumed while the app owns the LED. */
+	int err = pwm_is_ready_dt(&leds[0]) ? pm_device_runtime_get(leds[0].dev) : -ENODEV;
 
-	if (previous == color) {
+	if (err < 0) {
+		LOG_WRN("Status LED unavailable: %d", err);
+		return;
+	}
+	/* A stalled I2C read must not delay the mouse or Bluetooth work. */
+	k_work_queue_start(&light_work_queue, light_work_stack,
+			   K_THREAD_STACK_SIZEOF(light_work_stack), K_LOWEST_APPLICATION_THREAD_PRIO,
+			   NULL);
+	led_ready = true;
+}
+
+static void set_led(enum led_color color, uint32_t now)
+{
+	static uint32_t previous_pulse;
+	uint32_t duty = atomic_get(&led_duty);
+	uint32_t pulse = color == LED_OFF ? 0 : LED_PWM_PERIOD_NS * duty / 1000;
+
+	if (!led_ready || (color == led_color && pulse == previous_pulse)) {
 		return;
 	}
 	for (size_t i = 0; i < ARRAY_SIZE(leds); i++) {
-		gpio_pin_set_dt(&leds[i], (color & BIT(i)) != 0);
+		int err = pwm_set_dt(&leds[i], LED_PWM_PERIOD_NS, color & BIT(i) ? pulse : 0);
+
+		if (err < 0) {
+			if (previous_pulse != UINT32_MAX) {
+				LOG_WRN("Status LED update failed: %d", err);
+			}
+			previous_pulse = UINT32_MAX;
+			led_color_since = now;
+			return;
+		}
 	}
-	previous = color;
+	if (color != led_color) {
+		led_color_since = now;
+		led_color = color;
+	}
+	previous_pulse = pulse;
+}
+
+static uint32_t measure_led_duty(enum led_color sample_color)
+{
+	static const enum sensor_channel channels[] = {
+		SENSOR_CHAN_RED, SENSOR_CHAN_GREEN, SENSOR_CHAN_BLUE,
+	};
+
+	if (!device_is_ready(light_sensor) || sensor_sample_fetch(light_sensor) < 0) {
+		return LED_DEFAULT_DUTY_PERMILLE;
+	}
+
+	/* Use the lowest channel outside the emitted color to limit LED bleed. */
+	int32_t light = LIGHT_BRIGHT_COUNTS;
+	for (size_t i = 0; i < ARRAY_SIZE(channels); i++) {
+		struct sensor_value value;
+
+		if (sample_color & BIT(i)) {
+			continue;
+		}
+		if (sensor_channel_get(light_sensor, channels[i], &value) < 0) {
+			return LED_DEFAULT_DUTY_PERMILLE;
+		}
+		light = MIN(light, value.val1);
+	}
+	uint32_t above_dark = MAX(light - LIGHT_DARK_COUNTS, 0);
+	uint32_t target = LED_MIN_DUTY_PERMILLE +
+			  above_dark * (LED_MAX_DUTY_PERMILLE - LED_MIN_DUTY_PERMILLE) /
+				  (LIGHT_BRIGHT_COUNTS - LIGHT_DARK_COUNTS);
+	uint32_t duty = atomic_get(&led_duty);
+
+	if (duty > target) {
+		duty -= DIV_ROUND_UP(duty - target, 4);
+	} else {
+		duty += DIV_ROUND_UP(target - duty, 4);
+	}
+	LOG_DBG("Ambient light: %d counts, LED duty: %u permille", light, duty);
+	return duty;
+}
+
+static void sample_ambient_light(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	atomic_set(&led_duty, measure_led_duty(atomic_get(&light_sample_color)));
+	atomic_set(&light_sample_color, LIGHT_SAMPLE_IDLE);
+}
+
+K_WORK_DEFINE(light_work, sample_ambient_light);
+
+static void update_led_brightness(uint32_t now)
+{
+	static uint32_t last_sample;
+
+	/* Allow a full conversion after the last color change. The sensor shares
+	 * the LED's light guide, so measure with the LED off or a single color on.
+	 */
+	if (!led_ready || now - last_sample < LIGHT_SAMPLE_MS ||
+	    now - led_color_since < LIGHT_SETTLE_MS ||
+	    led_color == LED_AMBER || led_color == LED_PURPLE ||
+	    !atomic_cas(&light_sample_color, LIGHT_SAMPLE_IDLE, led_color)) {
+		return;
+	}
+	last_sample = now;
+	if (k_work_submit_to_queue(&light_work_queue, &light_work) < 0) {
+		atomic_set(&light_sample_color, LIGHT_SAMPLE_IDLE);
+	}
 }
 
 static bool update_battery(bool was_low)
@@ -138,33 +257,26 @@ static bool update_battery(bool was_low)
 
 static void update_led(uint32_t now, bool failed, bool low_battery)
 {
+	update_led_brightness(now);
 	if (failed || (low_battery && now % BATTERY_LED_PERIOD_MS < BATTERY_LED_PULSE_MS)) {
-		set_led(LED_RED);
+		set_led(LED_RED, now);
 	} else if (atomic_get(&hid_ready)) {
-		set_led(LED_GREEN);
+		set_led(LED_GREEN, now);
 	} else if (atomic_get(&suspended)) {
-		set_led(now % 2000 < 120 ? LED_GREEN : LED_OFF);
+		set_led(now % 2000 < 120 ? LED_GREEN : LED_OFF, now);
 	} else if (atomic_get(&connected)) {
-		set_led(now % 240 < 120 ? LED_AMBER : LED_OFF);
+		set_led(now % 240 < 120 ? LED_AMBER : LED_OFF, now);
 	} else if (atomic_get(&bonded) && !atomic_get(&pairing_open)) {
-		set_led(now % 1400 < 150 ? LED_PURPLE : LED_OFF);
+		set_led(now % 1400 < 150 ? LED_PURPLE : LED_OFF, now);
 	} else {
-		set_led(now % 1000 < 300 ? LED_BLUE : LED_OFF);
+		set_led(now % 1000 < 300 ? LED_BLUE : LED_OFF, now);
 	}
 }
 
 static int configure_gpio(void)
 {
-	int err;
+	int err = gpio_pin_configure_dt(&click_button, GPIO_INPUT);
 
-	for (size_t i = 0; i < ARRAY_SIZE(leds); i++) {
-		err = gpio_pin_configure_dt(&leds[i], GPIO_OUTPUT_INACTIVE);
-		if (err < 0) {
-			return err;
-		}
-	}
-
-	err = gpio_pin_configure_dt(&click_button, GPIO_INPUT);
 	return err < 0 ? err : gpio_pin_configure_dt(&pairing_button, GPIO_INPUT);
 }
 
@@ -411,8 +523,9 @@ int main(void)
 	uint8_t pending_buttons = 0;
 	bool sensor_failed = false;
 	bool advertising_failed = false;
-	int err = configure_gpio();
 
+	init_led();
+	int err = configure_gpio();
 	if (err == 0) {
 		err = gyro_init();
 	}
@@ -421,7 +534,7 @@ int main(void)
 	}
 	if (err < 0) {
 		LOG_ERR("Air Mouse startup failed: %d", err);
-		set_led(LED_RED);
+		set_led(LED_RED, k_uptime_get_32());
 		return 0;
 	}
 
