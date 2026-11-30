@@ -15,7 +15,8 @@ LOG_MODULE_REGISTER(air_mouse_gyro);
 #define CALIBRATION_SAMPLES 40
 #define STATIONARY_RATE 0.12f
 #define DEAD_ZONE (CONFIG_AIR_MOUSE_DEAD_ZONE_MRAD_S / 1000.0f)
-#define FILTER_WEIGHT 0.45f
+#define PRECISION_FILTER_WEIGHT 0.30f
+#define FAST_FILTER_WEIGHT 0.75f
 #define PRECISION_RATE 0.20f
 #define FAST_RATE 1.80f
 #define PRECISION_COUNTS_PER_RADIAN 450.0f
@@ -126,6 +127,13 @@ static int8_t axis_counts(struct gyro_axis *axis, float scale)
 	return (int8_t)whole;
 }
 
+static float cursor_speed_ramp(float speed)
+{
+	float ramp = CLAMP((speed - PRECISION_RATE) / (FAST_RATE - PRECISION_RATE), 0.0f, 1.0f);
+
+	return ramp * ramp * (3.0f - 2.0f * ramp);
+}
+
 static bool read_roll(float *roll)
 {
 	struct sensor_value accel[3];
@@ -222,8 +230,8 @@ int gyro_read_motion(float seconds, bool navigation_enabled, struct gyro_motion 
 	float lateral_rate = side_tilt_rate - side_tilt_bias;
 	float horizontal_rate = rates[0] - axes[0].bias;
 	float vertical_rate = rates[1] - axes[1].bias;
-	float rotation_rate = sqrtf(lateral_rate * lateral_rate +
-				    horizontal_rate * horizontal_rate + vertical_rate * vertical_rate);
+	float cursor_rate_squared = horizontal_rate * horizontal_rate + vertical_rate * vertical_rate;
+	float rotation_rate = sqrtf(lateral_rate * lateral_rate + cursor_rate_squared);
 
 	motion->rotation_radians = MAX(0.0f, rotation_rate - ROTATION_NOISE_RATE) * seconds;
 	motion->rotation_valid = true;
@@ -240,9 +248,16 @@ int gyro_read_motion(float seconds, bool navigation_enabled, struct gyro_motion 
 		}
 	}
 
-	for (size_t i = 0; i < ARRAY_SIZE(axes); i++) {
-		axes[i].filtered += FILTER_WEIGHT * (rates[i] - axes[i].bias - axes[i].filtered);
-	}
+	float previous_x = axes[0].filtered;
+	float previous_y = axes[1].filtered;
+	float previous_rate_squared = previous_x * previous_x + previous_y * previous_y;
+
+	/* Keep the filter responsive when a fast gesture comes to a stop. */
+	float filter_speed = sqrtf(MAX(cursor_rate_squared, previous_rate_squared));
+	float weight = PRECISION_FILTER_WEIGHT + (FAST_FILTER_WEIGHT - PRECISION_FILTER_WEIGHT) *
+						 cursor_speed_ramp(filter_speed);
+	axes[0].filtered += weight * (horizontal_rate - previous_x);
+	axes[1].filtered += weight * (vertical_rate - previous_y);
 
 	float x = axes[0].filtered;
 	float y = axes[1].filtered;
@@ -254,10 +269,9 @@ int gyro_read_motion(float seconds, bool navigation_enabled, struct gyro_motion 
 	}
 
 	/* Apply the same dead zone and gain to both axes to preserve diagonals. */
-	float ramp = CLAMP((speed - PRECISION_RATE) / (FAST_RATE - PRECISION_RATE), 0.0f, 1.0f);
 	float gain = PRECISION_COUNTS_PER_RADIAN + (FAST_COUNTS_PER_RADIAN -
 						   PRECISION_COUNTS_PER_RADIAN) *
-						  ramp * ramp * (3.0f - 2.0f * ramp);
+						  cursor_speed_ramp(speed);
 	float scale = (1.0f - DEAD_ZONE / speed) * gain * seconds;
 
 	motion->dx = axis_counts(&axes[0], scale);
